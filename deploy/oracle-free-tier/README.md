@@ -166,6 +166,17 @@ sudo journalctl -u gotohp-sync.service -f
   broken night costs time, never photos.
 - **One run at a time** (`flock`). Uploads run at `Nice=10` / idle I/O so they
   cannot starve the SFTP side.
+- **One Google account per folder (optional).** `ACCOUNT_MAP` in
+  `/etc/gotohp-sync/config.env` maps a top-level folder of the node to a stored
+  account: `ACCOUNT_MAP=mum=mum@gmail.com,dad=dad@gmail.com`. Files under `mum/`
+  and `dad/` upload with those accounts; everything else uses `ACCOUNT`, or the
+  account selected in gotohp. Each account is a separate invocation, one group
+  after another, never two at once. The accounts are added from the dashboard's
+  account card - one `oauth_token` each, all in the same `gotohp.config`.
+- **A nightly window (optional).** `RUN_WINDOW=22:00-06:00`, in UTC, makes the
+  timer a no-op outside those hours: no scan, no upload, exit 0, so the unit is
+  not red all day and the line is free when nobody asked for a backup. A window
+  that runs past midnight works; empty means any time.
 - **The receiving side is tuned, not throttled.** `sftp-tuning.sh` (installed as
   `gotohp-sftp-tuning`, re-applied on every deploy) sizes the TCP window for a
   long path, stops the congestion window restarting after every quiet gap, turns

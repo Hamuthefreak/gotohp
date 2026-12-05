@@ -44,6 +44,11 @@ STATE_DIR=${STATE_DIR:-/var/lib/gotohp-sync}
 GOTOHP_BIN=${GOTOHP_BIN:-/usr/local/bin/gotohp-cli}
 GOTOHP_CONFIG=${GOTOHP_CONFIG:-$STATE_DIR/gotohp.config}
 ACCOUNT=${ACCOUNT:-}
+# folder=email pairs, comma separated: a top-level folder of the node can be
+# uploaded to its own Google account. Empty means every file uses ACCOUNT.
+ACCOUNT_MAP=${ACCOUNT_MAP:-}
+# UTC HH:MM-HH:MM during which uploads may run. Empty means always.
+RUN_WINDOW=${RUN_WINDOW:-}
 THREADS=${THREADS:-3}
 BATCH_SIZE=${BATCH_SIZE:-200}
 DELETE_AFTER_UPLOAD=${DELETE_AFTER_UPLOAD:-false}
@@ -96,6 +101,33 @@ if [[ $PAIR_LIVE_PHOTOS != true ]] &&
 fi
 
 install -d -m 0700 "$STATE_DIR"
+
+# --- when may a run upload ------------------------------------------------
+# A nightly window keeps the box quiet when nobody asked it to work, and keeps
+# several phones from sharing the line in the evening. Times are UTC, like every
+# other timestamp this file prints. Empty RUN_WINDOW means "any time".
+window_minutes() {
+	local hh mm
+	[[ $1 =~ ^([0-9]{2}):([0-9]{2})$ ]] || return 1
+	hh=$((10#${BASH_REMATCH[1]}))
+	mm=$((10#${BASH_REMATCH[2]}))
+	((hh < 24 && mm < 60)) || return 1
+	printf '%s' $((hh * 60 + mm))
+}
+
+outside_window() {
+	local start end now
+	[[ -n $RUN_WINDOW ]] || return 1
+	start=$(window_minutes "${RUN_WINDOW%%-*}") || die "RUN_WINDOW must be HH:MM-HH:MM, got '$RUN_WINDOW'"
+	end=$(window_minutes "${RUN_WINDOW##*-}") || die "RUN_WINDOW must be HH:MM-HH:MM, got '$RUN_WINDOW'"
+	now=$((10#$(date -u +%H) * 60 + 10#$(date -u +%M)))
+	if ((start <= end)); then
+		((now < start || now >= end))
+	else
+		# A window that runs past midnight, e.g. 22:00-06:00.
+		((now < start && now >= end))
+	fi
+}
 
 exec 9>"$STATE_DIR/sync.lock"
 if ! flock -n 9; then
@@ -223,7 +255,7 @@ upload() {
 		--log-level "$LOG_LEVEL"
 	)
 
-	[[ -n $ACCOUNT ]] && cmd+=(--account "$ACCOUNT")
+	[[ -n ${ACCOUNT_FOR_RUN:-} ]] && cmd+=(--account "$ACCOUNT_FOR_RUN")
 	[[ $PAIR_LIVE_PHOTOS == true ]] && cmd+=(--pair-live-photos)
 	[[ $DELETE_AFTER_UPLOAD == true ]] && cmd+=(--delete)
 	[[ $SAVER == true ]] && cmd+=(--saver)
@@ -341,6 +373,14 @@ normalize_dates() {
 	return 0
 }
 
+# Nothing is scanned outside the window either: a run that will not upload has
+# no business hashing a library, and this keeps the box idle all day.
+if outside_window; then
+	log "outside the backup window $RUN_WINDOW (UTC); nothing to do"
+	write_activity waiting 0 0 "" "outside the backup window $RUN_WINDOW UTC" 0
+	exit 0
+fi
+
 normalize_dates
 write_activity scanning 0 0 "" "scanning the node"
 scan_repo "$CURRENT"
@@ -434,100 +474,162 @@ retry_batch() {
 
 check_disk_room
 
-uploaded=0
-pending=0
-network_suspect=false
-batches=$(((${#files[@]} + BATCH_SIZE - 1) / BATCH_SIZE))
-batch_index=0
-write_activity uploading 0 "$settled" "" "uploading ${#files[@]} file(s) in $batches batch(es)" null 0 "$batches"
-
-for ((offset = 0; offset < ${#files[@]}; offset += BATCH_SIZE)); do
-	batch=("${files[@]:offset:BATCH_SIZE}")
-	batch_index=$((batch_index + 1))
-
-	if upload "${batch[@]}"; then
-		mark_uploaded "${batch[@]}"
-		uploaded=$((uploaded + ${#batch[@]}))
-		log "batch of ${#batch[@]} uploaded (${uploaded}/${settled} this run)"
-		write_activity uploading "$uploaded" "$pending" "${batch[0]}" "uploading" null "$batch_index" "$batches"
-		continue
-	fi
-
-	log "batch of ${#batch[@]} reported failures; isolating the files that cause them"
-
-	# Probe a few files on their own. If not one of them can upload, the account
-	# or the network is the problem rather than these files, so nothing is
-	# blamed and the whole batch stays pending for the next run.
-	probe_count=${#batch[@]}
-	if ((probe_count > 3)); then
-		probe_count=3
-	fi
-	probe_ok=0
-	probe_failed=()
-
-	for ((probe = 0; probe < probe_count; probe++)); do
-		if [[ ! -f $SRC_DIR/${batch[$probe]} ]]; then
-			log "dropped '${batch[$probe]}': it left the node before it could be uploaded"
-			continue
-		fi
-		if upload "${batch[$probe]}"; then
-			mark_uploaded "${batch[$probe]}"
-			uploaded=$((uploaded + 1))
-			probe_ok=$((probe_ok + 1))
-			write_activity uploading "$uploaded" "$pending" "${batch[$probe]}" "uploading" null "$batch_index" "$batches"
-		else
-			probe_failed+=("${batch[$probe]}")
-			note_failure "${batch[$probe]}"
+# A top-level folder can belong to a different Google account, so three phones
+# can share this box and each land in its own library. Folders are uploaded one
+# group after another, never together, so a night's run never has two accounts
+# competing for the same connection.
+account_for() {
+	local folder=${1%%/*} entry
+	[[ -n $ACCOUNT_MAP ]] || return 0
+	local IFS=,
+	for entry in $ACCOUNT_MAP; do
+		if [[ ${entry%%=*} == "$folder" ]]; then
+			printf '%s' "${entry#*=}"
+			return 0
 		fi
 	done
+	return 0
+}
 
-	if ((probe_ok == 0)); then
-		# Nothing in the batch can go through, which is what a blip looks like.
-		# Pause and hand it over once more before blaming the account.
-		recovered=false
-		for ((attempt = 1; attempt <= NETWORK_RETRIES; attempt++)); do
-			if retry_batch "$attempt" "${batch[@]}"; then
-				recovered=true
-				break
-			fi
-		done
+run_group() {
+	local group_account=$1
+	shift
+	local -a group=("$@")
+	local -a batch=()
+	local -a probe_failed=()
+	local offset probe probe_count probe_ok path recovered attempt
 
-		if [[ $recovered == true ]]; then
+	ACCOUNT_FOR_RUN=$group_account
+
+	for ((offset = 0; offset < ${#group[@]}; offset += BATCH_SIZE)); do
+		batch=("${group[@]:offset:BATCH_SIZE}")
+		batch_index=$((batch_index + 1))
+
+		if upload "${batch[@]}"; then
 			mark_uploaded "${batch[@]}"
 			uploaded=$((uploaded + ${#batch[@]}))
-			log "batch of ${#batch[@]} uploaded after a retry ($((uploaded))/${settled} this run)"
+			log "batch of ${#batch[@]} uploaded (${uploaded}/${settled} this run)"
 			write_activity uploading "$uploaded" "$pending" "${batch[0]}" "uploading" null "$batch_index" "$batches"
 			continue
 		fi
 
-		warn "gotohp could not upload any file in this batch; keeping all ${#batch[@]} file(s) and treating it as an account or network problem"
-		note_failure "batch of ${#batch[@]}"
-		network_suspect=true
-		pending=$((pending + ${#batch[@]}))
-		break
-	fi
+		log "batch of ${#batch[@]} reported failures; isolating the files that cause them"
 
-	for path in ${probe_failed[@]+"${probe_failed[@]}"}; do
-		warn "'$path' failed on its own; kept for the next run"
-		pending=$((pending + 1))
-	done
-
-	for path in "${batch[@]:probe_count}"; do
-		if [[ ! -f $SRC_DIR/$path ]]; then
-			log "dropped '$path': it left the node before it could be uploaded"
-			continue
+		# Probe a few files on their own. If not one of them can upload, the account
+		# or the network is the problem rather than these files, so nothing is
+		# blamed and the whole batch stays pending for the next run.
+		probe_count=${#batch[@]}
+		if ((probe_count > 3)); then
+			probe_count=3
 		fi
-		write_activity uploading "$uploaded" "$pending" "$path" "uploading" null "$batch_index" "$batches"
-		if upload "$path"; then
-			mark_uploaded "$path"
-			uploaded=$((uploaded + 1))
-			write_activity uploading "$uploaded" "$pending" "$path" "uploading" null "$batch_index" "$batches"
-		else
-			note_failure "$path"
+		probe_ok=0
+		probe_failed=()
+
+		for ((probe = 0; probe < probe_count; probe++)); do
+			if [[ ! -f $SRC_DIR/${batch[$probe]} ]]; then
+				log "dropped '${batch[$probe]}': it left the node before it could be uploaded"
+				continue
+			fi
+			if upload "${batch[$probe]}"; then
+				mark_uploaded "${batch[$probe]}"
+				uploaded=$((uploaded + 1))
+				probe_ok=$((probe_ok + 1))
+				write_activity uploading "$uploaded" "$pending" "${batch[$probe]}" "uploading" null "$batch_index" "$batches"
+			else
+				probe_failed+=("${batch[$probe]}")
+				note_failure "${batch[$probe]}"
+			fi
+		done
+
+		if ((probe_ok == 0)); then
+			# Nothing in the batch can go through, which is what a blip looks like.
+			# Pause and hand it over once more before blaming the account.
+			recovered=false
+			for ((attempt = 1; attempt <= NETWORK_RETRIES; attempt++)); do
+				if retry_batch "$attempt" "${batch[@]}"; then
+					recovered=true
+					break
+				fi
+			done
+
+			if [[ $recovered == true ]]; then
+				mark_uploaded "${batch[@]}"
+				uploaded=$((uploaded + ${#batch[@]}))
+				log "batch of ${#batch[@]} uploaded after a retry ($((uploaded))/${settled} this run)"
+				write_activity uploading "$uploaded" "$pending" "${batch[0]}" "uploading" null "$batch_index" "$batches"
+				continue
+			fi
+
+			warn "gotohp could not upload any file in this batch; keeping all ${#batch[@]} file(s) and treating it as an account or network problem"
+			note_failure "batch of ${#batch[@]}"
+			network_suspect=true
+			pending=$((pending + ${#batch[@]}))
+			break
+		fi
+
+		for path in ${probe_failed[@]+"${probe_failed[@]}"}; do
 			warn "'$path' failed on its own; kept for the next run"
 			pending=$((pending + 1))
-		fi
+		done
+
+		for path in "${batch[@]:probe_count}"; do
+			if [[ ! -f $SRC_DIR/$path ]]; then
+				log "dropped '$path': it left the node before it could be uploaded"
+				continue
+			fi
+			write_activity uploading "$uploaded" "$pending" "$path" "uploading" null "$batch_index" "$batches"
+			if upload "$path"; then
+				mark_uploaded "$path"
+				uploaded=$((uploaded + 1))
+				write_activity uploading "$uploaded" "$pending" "$path" "uploading" null "$batch_index" "$batches"
+			else
+				note_failure "$path"
+				warn "'$path' failed on its own; kept for the next run"
+				pending=$((pending + 1))
+			fi
+			done
 	done
+}
+
+uploaded=0
+pending=0
+network_suspect=false
+batch_index=0
+
+# One group per Google account, in the order the folders first appear, with the
+# unmapped folders last. Each group is a separate gotohp invocation carrying its
+# own --account, so a run can fill three libraries without ever uploading two at
+# once.
+declare -A group_by_account=()
+declare -a group_order=()
+total_batches=0
+for path in "${files[@]}"; do
+	routed=$(account_for "$path")
+	key=${routed:-${ACCOUNT:-__default__}}
+	if [[ -z ${group_by_account[$key]+x} ]]; then
+		group_order+=("$key")
+		group_by_account[$key]=""
+	fi
+	group_by_account[$key]+="$path"$'\n'
+done
+for key in "${group_order[@]}"; do
+	group_count=$(printf '%s' "${group_by_account[$key]}" | grep -c . || true)
+	total_batches=$((total_batches + (group_count + BATCH_SIZE - 1) / BATCH_SIZE))
+done
+batches=$total_batches
+write_activity uploading 0 "$settled" "" "uploading ${#files[@]} file(s) in $batches batch(es)" null 0 "$batches"
+
+for key in "${group_order[@]}"; do
+	mapfile -t group_files <<<"${group_by_account[$key]%$'\n'}"
+	group_account=""
+	[[ $key != __default__ ]] && group_account=$key
+	if [[ -n $group_account ]]; then
+		log "${#group_files[@]} file(s) for $group_account"
+	fi
+	run_group "$group_account" "${group_files[@]}"
+	# A batch where nothing at all could upload means the account or the line is
+	# down; the next account would fail the same way, so the run stops here.
+	[[ $network_suspect == true ]] && break
 done
 
 mv "$CURRENT" "$PREVIOUS"

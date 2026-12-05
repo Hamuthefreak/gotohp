@@ -75,8 +75,15 @@ collect_state() {
 # lines next to it. Shipping both is what makes the dashboard live rather than
 # a snapshot of the last finished run.
 # ---------------------------------------------------------------------------
+# A JSON string body. Newlines and tabs have to become the two characters \n
+# and \t: a raw line break inside a JSON string makes the whole payload invalid,
+# which is how every activity report was answered with "expected JSON" and the
+# dashboard never showed a run while it was happening.
 json_text() {
-	printf '%s' "$1" | sed -e 's/\\/\\\\/g' -e 's/"/\\"/g' | tr -d '\000-\010\013\014\016-\037'
+	printf '%s' "$1" |
+		sed -e 's/\\/\\\\/g' -e 's/"/\\"/g' |
+		tr -d '\000-\010\013\014\016-\037' |
+		awk 'BEGIN { ORS = "" } { gsub(/\t/, "\\t"); if (NR > 1) printf "\\n"; printf "%s", $0 }'
 }
 
 activity_payload() {

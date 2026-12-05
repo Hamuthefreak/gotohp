@@ -378,6 +378,28 @@ fi
 
 mapfile -t files <"$ELIGIBLE"
 
+# A path can leave the node between the scan that listed it and the upload that
+# would read it: Watermelon's own cleanup, or its phone-side delete, does this.
+# gotohp-cli stats every argument and aborts the whole batch on the first
+# missing one, so one vanished file used to fail 199 good ones and end the run
+# red. Nothing can be uploaded from a path that is not there, so it is dropped
+# here, said out loud once, and not counted as pending.
+still_there=()
+for path in "${files[@]+"${files[@]}"}"; do
+	if [[ -f $SRC_DIR/$path ]]; then
+		still_there+=("$path")
+	else
+		log "dropped '$path': it left the node before it could be uploaded"
+	fi
+done
+files=("${still_there[@]+"${still_there[@]}"}")
+if ((${#files[@]} == 0)); then
+	log "every file that was waiting left the node before the upload; nothing to do"
+	mv "$CURRENT" "$PREVIOUS"
+	write_activity idle 0 0 "" "nothing to upload: the files left the node first" 0
+	exit 0
+fi
+
 # The node has to be able to accept the next file Watermelon sends. Checked
 # after the scan so an idle run never trips it, and before the first upload so a
 # full disk is one clear message rather than every file failing for its own
@@ -444,6 +466,10 @@ for ((offset = 0; offset < ${#files[@]}; offset += BATCH_SIZE)); do
 	probe_failed=()
 
 	for ((probe = 0; probe < probe_count; probe++)); do
+		if [[ ! -f $SRC_DIR/${batch[$probe]} ]]; then
+			log "dropped '${batch[$probe]}': it left the node before it could be uploaded"
+			continue
+		fi
 		if upload "${batch[$probe]}"; then
 			mark_uploaded "${batch[$probe]}"
 			uploaded=$((uploaded + 1))
@@ -487,6 +513,10 @@ for ((offset = 0; offset < ${#files[@]}; offset += BATCH_SIZE)); do
 	done
 
 	for path in "${batch[@]:probe_count}"; do
+		if [[ ! -f $SRC_DIR/$path ]]; then
+			log "dropped '$path': it left the node before it could be uploaded"
+			continue
+		fi
 		write_activity uploading "$uploaded" "$pending" "$path" "uploading" null "$batch_index" "$batches"
 		if upload "$path"; then
 			mark_uploaded "$path"

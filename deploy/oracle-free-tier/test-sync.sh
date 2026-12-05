@@ -30,6 +30,11 @@ export FAKE_LOG="$BASE/calls.log"
 cat >"$BASE/fake-gotohp" <<'STUB'
 #!/usr/bin/env bash
 printf 'CALL %s\n' "$*" >>"$FAKE_LOG"
+# A node can lose a file between the scan and the upload (Watermelon's cleanup,
+# or its phone-side delete). FAKE_DELETE removes one path on every call so the
+# batch is handed a path that is already gone, which is the shape that used to
+# fail every other file in it.
+[[ -n ${FAKE_DELETE:-} && -e $FAKE_DELETE ]] && rm -f "$FAKE_DELETE"
 if [[ ${FAKE_FAIL_ALL:-0} == 1 ]]; then
 	echo '{"failed":1,"error":"simulated outage"}'
 	exit 1
@@ -168,6 +173,19 @@ FAKE_FAIL_ALL=0
 run
 ck "recovers without intervention" "grep -q IMG_0100.JPG $BASE/state/uploaded.tsv && grep -q IMG_0101.JPG $BASE/state/uploaded.tsv"
 ck "clean run exits 0" "[[ $RC -eq 0 ]]"
+
+echo "== a file that left the node is dropped, not blamed =="
+echo gone >"$BASE/repo/2024/07/E_GONE.JPG"
+echo keep >"$BASE/repo/2024/07/F_KEEP.JPG"
+run
+FAKE_DELETE=$BASE/repo/2024/07/E_GONE.JPG
+export FAKE_DELETE
+run
+unset FAKE_DELETE
+ck "the vanished file is reported, not blamed" "grep -q 'dropped .*E_GONE.JPG' $BASE/out"
+ck "the rest of the batch still uploads" "grep -q F_KEEP.JPG $BASE/state/uploaded.tsv"
+ck "nothing is left pending for a file that is gone" "! grep -q 'still pending [1-9]' $BASE/out"
+ck "a run with only vanished files exits 0" "[[ $RC -eq 0 ]]"
 
 echo "== overlapping run is refused =="
 (

@@ -311,6 +311,27 @@ printf 'const tool = 1;\n' >"$ex_root/src/mcp/tools/courses/documents.ts"
 # The server's entry point takes the unit's pass-through flag, so the fixture
 # needs one; the patch reports it missing rather than inventing a file.
 printf 'const x = 1;\n' >"$ex_root/src/index.ts"
+# The fixture stands for the upstream checkout, so it carries the files the
+# patch has to edit there: the manifest the PDF reader is added to, and the two
+# course tools whose wording it corrects. A patch that cannot find them is a
+# real failure on a real tree, so it must not be tolerated here either.
+cat >"$ex_root/package.json" <<'JSON'
+{
+  "name": "omnivox-mcp",
+  "dependencies": {}
+}
+JSON
+cat >"$ex_root/src/mcp/tools/courses/assignment-detail.ts" <<'TS'
+        const instructions = extractHtmlPreview(t.Enonce, 20_000);
+        if (instructions) lines.push('', '## Instructions', instructions);
+TS
+cat >"$ex_root/src/mcp/tools/courses/cancelled.ts" <<'TS'
+        if (data.cancelled_classes.length === 0) {
+            return {
+                content: [{ type: 'text', text: '# Cancelled classes\nNo cancelled classes.' }],
+            };
+        }
+TS
 out=$(python3 ./patch-extra-tools.py "$ex_root" 2>&1)
 (( $? == 0 )) && ok 'the patch exits 0 on a tree it touched' || no 'the patch exits 0 on a tree it touched'
 # A patched module with its entry point renamed away is still a patched tree, and
@@ -328,6 +349,9 @@ has 'it saves the file the document points at' 'PathFichier' "$(cat "$ex_root/sr
 has 'the MIO attachment tool is added' 'get-mio-message-link' "$(cat "$ex_root/src/mcp/tools/extra/mio-message-link.ts" 2>/dev/null)"
 has 'it checks the pair before asking Omnivox' 'ResolveMioAttachment' "$(cat "$ex_root/src/mcp/tools/extra/mio-message-link.ts" 2>/dev/null)"
 has 'the campus events tool is added' 'get-campus-events' "$(cat "$ex_root/src/mcp/tools/extra/campus-events.ts" 2>/dev/null)"
+has 'the PDF reader is packaged for read-document' '"unpdf"' "$(cat "$ex_root/package.json" 2>/dev/null)"
+has 'an assignment with no text says what Omnivox sent' 'carry no text' "$(cat "$ex_root/src/mcp/tools/courses/assignment-detail.ts" 2>/dev/null)"
+has 'an empty list beside a false flag is not called "none"' 'IndicateurAucunCoursAnnule is false' "$(cat "$ex_root/src/mcp/tools/courses/cancelled.ts" 2>/dev/null)"
 # "The next days and weeks" is not one calendar page: the tool has to page until
 # the window ends, and a single call would silently cover only the first page.
 sched=$(cat "$ex_root/src/mcp/tools/extra/upcoming-schedule.ts" 2>/dev/null)
